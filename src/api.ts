@@ -7,14 +7,13 @@ import type {
   ListPage,
   Mode,
   MutateResult,
-  ScanSummary,
 } from "./types";
 
 export function listDrives(): Promise<DriveInfo[]> {
   return invoke("list_drives");
 }
 
-export function scanDrive(letter: string): Promise<ScanSummary> {
+export function scanDrive(letter: string): Promise<void> {
   return invoke("scan_drive", { letter });
 }
 
@@ -27,7 +26,11 @@ export function listEntries(input: {
   category: Mode;
   showHidden: boolean;
   sort: string;
-  search: string;
+  name: string;
+  path: string;
+  minSize: number;
+  maxSize: number;
+  recentDays: number;
   offset: number;
   limit: number;
 }): Promise<ListPage> {
@@ -43,8 +46,9 @@ export function deleteEntries(
   confirmed: boolean,
   allowSensitive: boolean,
   allowMicrosoft: boolean,
+  allowSystem: boolean,
 ): Promise<MutateResult> {
-  return invoke("delete_entries", { ids, confirmed, allowSensitive, allowMicrosoft });
+  return invoke("delete_entries", { ids, confirmed, allowSensitive, allowMicrosoft, allowSystem });
 }
 
 export function cleanupRun(buckets: string[]): Promise<MutateResult> {
@@ -57,6 +61,43 @@ export function launchEntry(id: number): Promise<void> {
 
 export function revealEntry(id: number): Promise<void> {
   return invoke("reveal_entry", { id });
+}
+
+export function openContainingFolder(id: number): Promise<void> {
+  return invoke("open_containing_folder", { id });
+}
+
+export type PlaybackOpen = {
+  id: number;
+  mode: string;
+  mime: string;
+  videoMime: string;
+  duration: number;
+  width: number;
+  height: number;
+};
+
+export function openPlayback(path: string): Promise<PlaybackOpen> {
+  return invoke("open_playback", { path });
+}
+
+export function configurePlayback(id: number, audio: boolean): Promise<void> {
+  return invoke("configure_playback", { id, audio });
+}
+
+export function seekPlayback(id: number, ms: number): Promise<void> {
+  return invoke("seek_playback", { id, ms });
+}
+
+export async function pullPlayback(id: number): Promise<Uint8Array> {
+  const value = await invoke<ArrayBuffer | number[]>("pull_playback", { id });
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (Array.isArray(value)) return Uint8Array.from(value);
+  return new Uint8Array(value as ArrayBuffer);
+}
+
+export function closePlayback(id: number): Promise<void> {
+  return invoke("close_playback", { id });
 }
 
 export function latestUpdate(): Promise<LatestUpdate> {

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DiskFlow",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "identifier": "com.diskflow.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -18,22 +18,47 @@
         "minWidth": 1080,
         "minHeight": 700,
         "resizable": true,
+        "decorations": false,
         "center": true,
-        "backgroundColor": "#f3f5f8"
+        "backgroundColor": "#16181d"
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "**",
+          "/**",
+          "A:/**", "B:/**", "C:/**", "D:/**", "E:/**", "F:/**", "G:/**", "H:/**",
+          "I:/**", "J:/**", "K:/**", "L:/**", "M:/**", "N:/**", "O:/**", "P:/**",
+          "Q:/**", "R:/**", "S:/**", "T:/**", "U:/**", "V:/**", "W:/**", "X:/**",
+          "Y:/**", "Z:/**"
+        ]
+      }
     }
   },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "Lysacae",
+    "homepage": "https://github.com/Lysacae/DiskFlow",
+    "copyright": "Copyright (c) 2026 Lysacae",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "languages": ["French"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "./windows/installer-hooks.nsh"
+      }
+    }
   }
 }

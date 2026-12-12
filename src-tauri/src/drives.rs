@@ -1,8 +1,15 @@
 use serde::Serialize;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, FILE_ATTRIBUTE_NORMAL,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::{
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    StorageDeviceSeekPenaltyProperty, STORAGE_PROPERTY_QUERY,
 };
 
 #[derive(Clone, Serialize)]
@@ -45,15 +52,63 @@ pub fn list_drives() -> Result<Vec<DriveInfo>, String> {
             total,
             free: free_avail,
             used: total.saturating_sub(free_avail),
-            kind: match kind {
-                2 => "Amovible".into(),
-                3 => "Disque local".into(),
-                4 => "Réseau".into(),
-                _ => "Disque".into(),
-            },
+            kind: media_kind(letter as char, kind),
         });
     }
     Ok(drives)
+}
+
+fn media_kind(letter: char, drive_type: u32) -> String {
+    if drive_type == 4 {
+        return "Réseau".into();
+    }
+    match seek_penalty(letter) {
+        Some(false) => "SSD".into(),
+        Some(true) => "HDD".into(),
+        None if drive_type == 2 => "Amovible".into(),
+        None => "Disque".into(),
+    }
+}
+
+fn seek_penalty(letter: char) -> Option<bool> {
+    let path = format!("\\\\.\\{letter}:");
+    let wide = wide(&path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut penalty = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const STORAGE_PROPERTY_QUERY as *const _),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(&mut penalty as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR as *mut _),
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+    }
+    ok.ok()?;
+    Some(penalty.IncursSeekPenalty)
 }
 
 fn volume_label(root: &[u16]) -> String {

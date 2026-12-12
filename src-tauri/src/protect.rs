@@ -61,10 +61,11 @@ fn starts_dir(rest: &str, prefix: &str) -> bool {
 }
 
 fn is_system(rest: &str, name: &str) -> bool {
+    if rest == "\\program files" || rest == "\\program files (x86)" {
+        return true;
+    }
     const PREFIXES: &[&str] = &[
         "\\windows",
-        "\\program files",
-        "\\program files (x86)",
         "\\programdata",
         "\\$recycle.bin",
         "\\system volume information",
@@ -122,6 +123,13 @@ fn is_sensitive(lower: &str, name: &str) -> bool {
         || lower.ends_with("\\microsoft\\edge\\user data")
 }
 
+pub fn under_program_files(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let lower = raw.replace('/', "\\").to_lowercase();
+    let rest = strip_drive(&lower);
+    starts_dir(rest, "\\program files") || starts_dir(rest, "\\program files (x86)")
+}
+
 fn is_microsoft(lower: &str) -> bool {
     lower.contains("\\microsoft\\")
         || lower.ends_with("\\microsoft")
@@ -132,6 +140,27 @@ fn is_microsoft(lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_files_root_stays_system() {
+        assert_eq!(classify(Path::new(r"C:\Program Files")), Protection::System);
+        assert_eq!(
+            classify(Path::new(r"C:\Program Files (x86)")),
+            Protection::System
+        );
+    }
+
+    #[test]
+    fn program_files_contents_can_be_selected() {
+        assert_eq!(
+            classify(Path::new(r"C:\Program Files\VideoLAN\VLC\vlc.exe")),
+            Protection::Libre
+        );
+        assert_eq!(
+            classify(Path::new(r"C:\Program Files (x86)\Foo\uninstall.exe")),
+            Protection::Libre
+        );
+    }
 
     #[test]
     fn windows_is_system() {

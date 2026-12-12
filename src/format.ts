@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.0.0";
+export const APP_VERSION = "0.1.0.01";
 
 const UNITS = ["o", "Ko", "Mo", "Go", "To", "Po"];
 
@@ -58,7 +58,7 @@ export function isNewerVersion(latest: string, current: string): boolean {
       .map((part) => parseInt(part, 10) || 0);
   const left = parse(latest);
   const right = parse(current);
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     const delta = (left[i] || 0) - (right[i] || 0);
     if (delta !== 0) return delta > 0;
   }

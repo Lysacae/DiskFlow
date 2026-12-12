@@ -33,6 +33,7 @@ pub fn delete_ids(
     confirmed: bool,
     allow_sensitive: bool,
     allow_microsoft: bool,
+    allow_system: bool,
 ) -> Result<MutateResult, String> {
     let selected = unique_ids(index, ids);
     if selected.is_empty() {
@@ -49,7 +50,7 @@ pub fn delete_ids(
             return blocked("Le disque lui-même ne peut pas être supprimé.");
         }
         let (system, microsoft, sensitive) = index.subtree_flags(*id);
-        if system || fresh_class(index, *id) == Protection::System {
+        if !allow_system && (system || fresh_class(index, *id) == Protection::System) {
             return blocked("Un élément système est dans la sélection. DiskFlow le laisse isolé.");
         }
         if sensitive {
@@ -223,6 +224,25 @@ pub fn launch(index: &ScanIndex, id: u32) -> Result<(), String> {
     shell_open(&path)
 }
 
+pub fn open_containing_folder(index: &ScanIndex, id: u32) -> Result<(), String> {
+    if id as usize >= index.len() {
+        return Err("Élément introuvable.".into());
+    }
+    let path = index.path_of(id);
+    let folder = if index.is_dir(id) {
+        path
+    } else {
+        path.parent()
+            .map(|parent| parent.to_path_buf())
+            .ok_or_else(|| "Dossier introuvable.".to_string())?
+    };
+    Command::new("explorer")
+        .arg(&folder)
+        .spawn()
+        .map_err(|e| format!("Explorateur indisponible : {e}"))?;
+    Ok(())
+}
+
 pub fn reveal(index: &ScanIndex, id: u32) -> Result<(), String> {
     if id as usize >= index.len() {
         return Err("Élément introuvable.".into());
@@ -256,7 +276,10 @@ pub fn shell_open(path: &Path) -> Result<(), String> {
 }
 
 pub fn open_project_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://github.com/Lysacae/DiskFlow") {
+    if !url.starts_with("https://github.com/Lysacae/DiskFlow")
+        && url != "https://github.com/Lysacae"
+        && url != "https://github.com/Lysacae/"
+    {
         return Err("Adresse non autorisée.".into());
     }
     shell_open(Path::new(url))

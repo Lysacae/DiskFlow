@@ -26,8 +26,12 @@ pub struct LatestUpdate {
     pub filename: Option<String>,
 }
 
+type Version = (u32, u32, u32, u32);
+
+const DISPLAY_VERSION: &str = "0.1.0.01";
+
 struct ListedRelease {
-    version: (u32, u32, u32),
+    version: Version,
     label: String,
     body: String,
     download_url: Option<String>,
@@ -36,7 +40,7 @@ struct ListedRelease {
 
 #[tauri::command]
 pub fn app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    DISPLAY_VERSION.to_string()
 }
 
 #[tauri::command]
@@ -44,8 +48,8 @@ pub fn latest_update(current_version: Option<String>) -> Result<LatestUpdate, St
     let current = current_version
         .as_deref()
         .and_then(parse_semver)
-        .or_else(|| parse_semver(env!("CARGO_PKG_VERSION")))
-        .unwrap_or((0, 0, 0));
+        .or_else(|| parse_semver(DISPLAY_VERSION))
+        .unwrap_or((0, 0, 0, 0));
     let raw = fetch_github_releases()?;
     let releases: Vec<ListedRelease> = raw.iter().filter_map(parse_listed_release).collect();
     let Some(latest) = releases.iter().max_by(|a, b| a.version.cmp(&b.version)) else {
@@ -170,7 +174,10 @@ fn parse_listed_release(data: &Value) -> Option<ListedRelease> {
     }
     let tag = data.get("tag_name").and_then(|v| v.as_str())?;
     let version = parse_semver(tag)?;
-    let label = format!("{}.{}.{}", version.0, version.1, version.2);
+    let label = format!(
+        "{}.{}.{}.{:02}",
+        version.0, version.1, version.2, version.3
+    );
     let body = data.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let (download_url, filename) = pick_setup_asset(data);
     Some(ListedRelease {
@@ -214,7 +221,7 @@ fn pick_setup_asset(release: &Value) -> (Option<String>, Option<String>) {
     (download_url, filename)
 }
 
-fn aggregate_newer_notes(current: (u32, u32, u32), releases: &[ListedRelease]) -> String {
+fn aggregate_newer_notes(current: Version, releases: &[ListedRelease]) -> String {
     let mut newer: Vec<&ListedRelease> = releases.iter().filter(|rel| rel.version > current).collect();
     newer.sort_by(|a, b| a.version.cmp(&b.version));
     newer
@@ -231,13 +238,25 @@ fn aggregate_newer_notes(current: (u32, u32, u32), releases: &[ListedRelease]) -
         .join("\n\n")
 }
 
-fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+fn parse_semver(raw: &str) -> Option<Version> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let mut parts = trimmed.split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next()?.parse().ok()?;
-    let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
-    Some((major, minor, patch))
+    let trimmed = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut nums = [0u32; 4];
+    let mut count = 0usize;
+    for part in trimmed.split('.') {
+        if count >= 4 {
+            break;
+        }
+        if part.is_empty() {
+            return None;
+        }
+        nums[count] = part.parse().ok()?;
+        count += 1;
+    }
+    if count < 2 {
+        return None;
+    }
+    Some((nums[0], nums[1], nums[2], nums[3]))
 }
 
 fn empty_update() -> LatestUpdate {
@@ -374,13 +393,16 @@ fn norm_dir(path: &Path) -> String {
 }
 
 fn registry_install_dir() -> Option<PathBuf> {
-    let mut cmd = Command::new("reg");
-    cmd.args([
-        "query",
+    const KEYS: [&str; 2] = [
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\DiskFlow",
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\DiskFlow",
-        "/v",
-        "InstallLocation",
-    ]);
+    ];
+    KEYS.iter().find_map(|key| registry_value(key))
+}
+
+fn registry_value(key: &str) -> Option<PathBuf> {
+    let mut cmd = Command::new("reg");
+    cmd.args(["query", key, "/v", "InstallLocation"]);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);

@@ -1,5 +1,6 @@
 mod actions;
 mod drives;
+mod playback;
 mod preview;
 mod protect;
 mod scan;
@@ -10,13 +11,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use scan::ScanIndex;
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 struct AppState {
     index: Mutex<Option<ScanIndex>>,
     cancel: Arc<AtomicBool>,
     scanning: Arc<AtomicBool>,
     previews: Mutex<Vec<(u32, String)>>,
+    playback: Mutex<playback::Hub>,
 }
 
 struct FlagReset(Arc<AtomicBool>);
@@ -54,18 +56,38 @@ fn list_drives() -> Result<Vec<drives::DriveInfo>, String> {
 }
 
 #[tauri::command]
-fn scan_drive(app: tauri::AppHandle, state: State<AppState>, letter: String) -> Result<scan::ScanSummary, String> {
+fn scan_drive(app: AppHandle, letter: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
     if state.scanning.swap(true, Ordering::SeqCst) {
         return Err("Une analyse est déjà en cours.".into());
     }
-    let _reset = FlagReset(state.scanning.clone());
     state.cancel.store(false, Ordering::SeqCst);
     *lock(&state.index) = None;
     lock(&state.previews).clear();
-    let built = scan::build(&app, &letter, &state.cancel)?;
-    let summary = built.summary.clone();
-    *lock(&state.index) = Some(built.index);
-    Ok(summary)
+    let cancel = state.cancel.clone();
+    let scanning = state.scanning.clone();
+    let worker = app.clone();
+    std::thread::Builder::new()
+        .name("diskflow-scan".into())
+        .spawn(move || {
+            let _reset = FlagReset(scanning);
+            let state = worker.state::<AppState>();
+            match scan::build(&worker, &letter, &cancel) {
+                Ok(built) => {
+                    let summary = built.summary.clone();
+                    *lock(&state.index) = Some(built.index);
+                    let _ = worker.emit("scan-done", summary);
+                }
+                Err(message) => {
+                    let _ = worker.emit("scan-error", message);
+                }
+            }
+        })
+        .map_err(|err| {
+            state.scanning.store(false, Ordering::SeqCst);
+            err.to_string()
+        })?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -80,7 +102,11 @@ fn list_entries(
     category: String,
     show_hidden: bool,
     sort: String,
-    search: String,
+    name: String,
+    path: String,
+    min_size: u64,
+    max_size: u64,
+    recent_days: u32,
     offset: u32,
     limit: u32,
 ) -> Result<scan::ListPage, String> {
@@ -92,7 +118,13 @@ fn list_entries(
         &category,
         show_hidden,
         &sort,
-        &search,
+        &scan::EntryQuery {
+            name,
+            path,
+            min_size,
+            max_size,
+            recent_days,
+        },
         offset as usize,
         limit,
     )
@@ -145,10 +177,18 @@ fn delete_entries(
     confirmed: bool,
     allow_sensitive: bool,
     allow_microsoft: bool,
+    allow_system: bool,
 ) -> Result<actions::MutateResult, String> {
     let mut guard = lock(&state.index);
     let index = guard.as_mut().ok_or("Aucune analyse.")?;
-    let result = actions::delete_ids(index, &ids, confirmed, allow_sensitive, allow_microsoft)?;
+    let result = actions::delete_ids(
+        index,
+        &ids,
+        confirmed,
+        allow_sensitive,
+        allow_microsoft,
+        allow_system,
+    )?;
     if result.deleted > 0 {
         lock(&state.previews).clear();
     }
@@ -180,6 +220,39 @@ fn reveal_entry(state: State<AppState>, id: u32) -> Result<(), String> {
     actions::reveal(index, id)
 }
 
+#[tauri::command]
+fn open_playback(state: State<AppState>, path: String) -> Result<playback::PlaybackOpen, String> {
+    playback::open(&mut lock(&state.playback), &path)
+}
+
+#[tauri::command]
+fn configure_playback(state: State<AppState>, id: u64, audio: bool) -> Result<(), String> {
+    playback::configure(&mut lock(&state.playback), id, audio)
+}
+
+#[tauri::command]
+fn seek_playback(state: State<AppState>, id: u64, ms: u64) -> Result<(), String> {
+    playback::seek(&mut lock(&state.playback), id, ms)
+}
+
+#[tauri::command]
+fn pull_playback(state: State<AppState>, id: u64) -> Result<tauri::ipc::Response, String> {
+    let bytes = playback::pull(&mut lock(&state.playback), id)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn close_playback(state: State<AppState>, id: u64) {
+    playback::close(&mut lock(&state.playback), id);
+}
+
+#[tauri::command]
+fn open_containing_folder(state: State<AppState>, id: u32) -> Result<(), String> {
+    let guard = lock(&state.index);
+    let index = guard.as_ref().ok_or("Aucune analyse.")?;
+    actions::open_containing_folder(index, id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -188,6 +261,13 @@ pub fn run() {
             cancel: Arc::new(AtomicBool::new(false)),
             scanning: Arc::new(AtomicBool::new(false)),
             previews: Mutex::new(Vec::new()),
+            playback: Mutex::new(playback::Hub::new()),
+        })
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_icon(tauri::include_image!("icons/128x128.png"));
+            }
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_drives,
@@ -199,6 +279,12 @@ pub fn run() {
             cleanup_run,
             launch_entry,
             reveal_entry,
+            open_containing_folder,
+            open_playback,
+            configure_playback,
+            seek_playback,
+            pull_playback,
+            close_playback,
             updates::app_version,
             updates::latest_update,
             updates::open_update_url,

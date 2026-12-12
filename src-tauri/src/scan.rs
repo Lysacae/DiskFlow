@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -14,6 +14,7 @@ const HIDDEN: u16 = 2;
 const NOACCESS: u16 = 8;
 const REPARSE: u16 = 16;
 const DELETED: u16 = 32;
+const NO_AUTO: u16 = 64;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const NONE_BUCKET: u8 = 255;
@@ -44,6 +45,7 @@ pub struct Node {
     bucket: u8,
     size: u64,
     mtime: u64,
+    atime: u64,
 }
 
 pub struct ScanIndex {
@@ -131,6 +133,48 @@ pub struct ListPage {
     pub crumbs: Vec<Crumb>,
 }
 
+pub struct EntryQuery {
+    pub name: String,
+    pub path: String,
+    pub min_size: u64,
+    pub max_size: u64,
+    pub recent_days: u32,
+}
+
+struct PreparedQuery {
+    name: String,
+    path: String,
+    min_size: u64,
+    max_size: u64,
+    recent_days: u32,
+    now: u64,
+    global: bool,
+}
+
+fn prepare_query(query: &EntryQuery) -> PreparedQuery {
+    let name = query.name.trim().to_lowercase();
+    let path = query.path.trim().to_lowercase();
+    let (min_size, max_size) = if query.max_size > 0 && query.min_size > query.max_size {
+        (query.max_size, query.min_size)
+    } else {
+        (query.min_size, query.max_size)
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let global = !path.is_empty() || min_size > 0 || max_size > 0 || query.recent_days > 0;
+    PreparedQuery {
+        name,
+        path,
+        min_size,
+        max_size,
+        recent_days: query.recent_days,
+        now,
+        global,
+    }
+}
+
 pub struct Inspected {
     pub entry: EntryView,
     pub modified: u64,
@@ -160,6 +204,7 @@ struct Builder {
     files: u64,
     dirs: u64,
     seen_bytes: u64,
+    last_emit: Instant,
 }
 
 pub fn build(app: &AppHandle, letter: &str, cancel: &AtomicBool) -> Result<Built, String> {
@@ -175,9 +220,20 @@ pub fn build(app: &AppHandle, letter: &str, cancel: &AtomicBool) -> Result<Built
         files: 0,
         dirs: 0,
         seen_bytes: 0,
+        last_emit: Instant::now(),
     };
     emit(app, &builder, &root);
     ingest_dir(&mut builder, app, &root, u32::MAX, true, 0, cancel)?;
+    let _ = app.emit(
+        "scan-progress",
+        ScanProgress {
+            drive: builder.drive.clone(),
+            files: builder.files,
+            dirs: builder.dirs,
+            bytes: builder.seen_bytes,
+            current: "Classement des fichiers…".into(),
+        },
+    );
     builder.mark_duplicates();
     let mut index = builder.finish();
     index.sort_categories();
@@ -217,7 +273,7 @@ fn ingest_dir(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    let id = builder.push_node(parent, &name, "", 0, DIR, Protection::Libre, Category::Folder, 0);
+    let id = builder.push_node(parent, &name, "", 0, DIR, Protection::Libre, Category::Folder, 0, 0);
     builder.dirs += 1;
     let protection = if is_root {
         Protection::Libre
@@ -258,14 +314,22 @@ fn ingest_dir(
             if attrs & FILE_ATTRIBUTE_HIDDEN != 0 {
                 builder.nodes[cid as usize].flags |= HIDDEN;
             }
+            builder.nodes[cid as usize].mtime = modified_secs(&meta);
+            builder.nodes[cid as usize].atime = accessed_secs(&meta);
             total = total.saturating_add(builder.nodes[cid as usize].size);
             children.push(cid);
         } else {
             let size = if is_dir { 0 } else { meta.len() };
             let mtime = modified_secs(&meta);
+            let atime = accessed_secs(&meta);
             let flags = if is_dir { DIR } else { 0 }
                 | if is_hidden_name(&child_name, attrs) { HIDDEN } else { 0 }
-                | if is_reparse { REPARSE } else { 0 };
+                | if is_reparse { REPARSE } else { 0 }
+                | if !is_dir && protect::under_program_files(&child_path) {
+                    NO_AUTO
+                } else {
+                    0
+                };
             let class = protect::classify(&child_path);
             let category = if is_dir {
                 Category::Folder
@@ -273,7 +337,7 @@ fn ingest_dir(
                 category_of(&child_name)
             };
             let ext = if is_dir { String::new() } else { extension_of(&child_name) };
-            let cid = builder.push_node(id, &child_name, &ext, size, flags, class, category, mtime);
+            let cid = builder.push_node(id, &child_name, &ext, size, flags, class, category, mtime, atime);
             if !is_dir {
                 builder.files += 1;
                 builder.seen_bytes = builder.seen_bytes.saturating_add(size);
@@ -285,8 +349,8 @@ fn ingest_dir(
             }
             total = total.saturating_add(size);
             children.push(cid);
-            if builder.files % 400 == 0 {
-                emit(app, builder, path);
+            if builder.files % 64 == 0 {
+                touch_progress(app, builder, path);
             }
         }
     }
@@ -306,6 +370,7 @@ impl Builder {
         protection: Protection,
         category: Category,
         mtime: u64,
+        atime: u64,
     ) -> u32 {
         let (name_off, name_len) = intern(&mut self.bytes, name);
         let (ext_off, ext_len) = intern(&mut self.bytes, ext);
@@ -322,6 +387,7 @@ impl Builder {
             bucket: NONE_BUCKET,
             size,
             mtime,
+            atime,
         });
         self.kids.push(Vec::new());
         id
@@ -331,6 +397,7 @@ impl Builder {
         let mut pending = Vec::new();
         for (id, node) in self.nodes.iter().enumerate().skip(1) {
             if node.flags & DIR != 0
+                || node.flags & NO_AUTO != 0
                 || node.protection != 0
                 || node.size < 1024 * 1024
                 || node.bucket != NONE_BUCKET
@@ -488,14 +555,14 @@ impl ScanIndex {
         category: &str,
         show_hidden: bool,
         sort: &str,
-        search: &str,
+        query: &EntryQuery,
         offset: usize,
         limit: usize,
     ) -> Result<ListPage, String> {
         if self.nodes.is_empty() {
             return Err("Aucune analyse.".into());
         }
-        let mut ids = self.collect_ids(parent, category, show_hidden, search)?;
+        let mut ids = self.collect_ids(parent, category, show_hidden, query)?;
         self.sort_ids(&mut ids, category, sort);
         let total = ids.len() as u64;
         let total_size = ids.iter().fold(0u64, |acc, id| {
@@ -525,25 +592,33 @@ impl ScanIndex {
         parent: u32,
         category: &str,
         show_hidden: bool,
-        search: &str,
+        query: &EntryQuery,
     ) -> Result<Vec<u32>, String> {
-        let query = search.trim().to_lowercase();
+        let prepared = prepare_query(query);
         let mut ids = Vec::new();
+        let global = prepared.global;
         match category {
+            "tout" if global => {
+                for id in 1..self.nodes.len() as u32 {
+                    if self.visible(id, show_hidden, &prepared) {
+                        ids.push(id);
+                    }
+                }
+            }
             "tout" => {
                 if parent as usize >= self.nodes.len() {
                     return Err("Dossier introuvable.".into());
                 }
                 let children = self.kids[parent as usize].clone();
                 for id in children {
-                    if self.visible(id, show_hidden, &query) {
+                    if self.visible(id, show_hidden, &prepared) {
                         ids.push(id);
                     }
                 }
             }
             "proteges" => {
                 for id in 1..self.nodes.len() as u32 {
-                    if self.is_protection_root(id) && self.matches_search(id, &query) {
+                    if self.is_protection_root(id) && self.matches_query(id, &prepared) {
                         ids.push(id);
                     }
                 }
@@ -552,7 +627,7 @@ impl ScanIndex {
                 let cats = categories_for(category).ok_or("Type inconnu.")?;
                 for cat in cats {
                     for id in &self.by_cat[cat as usize] {
-                        if self.visible(*id, show_hidden, &query) {
+                        if self.visible(*id, show_hidden, &prepared) {
                             ids.push(*id);
                         }
                     }
@@ -596,7 +671,7 @@ impl ScanIndex {
         }
     }
 
-    fn visible(&self, id: u32, show_hidden: bool, query: &str) -> bool {
+    fn visible(&self, id: u32, show_hidden: bool, query: &PreparedQuery) -> bool {
         let node = &self.nodes[id as usize];
         if node.flags & DELETED != 0 {
             return false;
@@ -604,14 +679,34 @@ impl ScanIndex {
         if !show_hidden && node.flags & HIDDEN != 0 {
             return false;
         }
-        self.matches_search(id, query)
+        self.matches_query(id, query)
     }
 
-    fn matches_search(&self, id: u32, query: &str) -> bool {
-        if query.is_empty() {
-            return true;
+    fn matches_query(&self, id: u32, query: &PreparedQuery) -> bool {
+        if !query.name.is_empty() && !self.name(id).to_lowercase().contains(&query.name) {
+            return false;
         }
-        self.name(id).to_lowercase().contains(query)
+        let node = &self.nodes[id as usize];
+        if query.min_size > 0 && node.size < query.min_size {
+            return false;
+        }
+        if query.max_size > 0 && node.size > query.max_size {
+            return false;
+        }
+        if query.recent_days > 0 {
+            let stamp = node.mtime.max(node.atime);
+            let window = query.recent_days as u64 * 86_400;
+            if stamp == 0 || query.now.saturating_sub(stamp) > window {
+                return false;
+            }
+        }
+        if !query.path.is_empty() {
+            let path = self.path_of(id).to_string_lossy().to_lowercase();
+            if !path.contains(&query.path) {
+                return false;
+            }
+        }
+        true
     }
 
     fn is_protection_root(&self, id: u32) -> bool {
@@ -666,7 +761,7 @@ impl ScanIndex {
             } else {
                 PreviewRequest::Icon(self.path_of(id))
             }
-        } else if node.category == Category::Image as u8 {
+        } else if node.category == Category::Image as u8 || node.category == Category::Video as u8 {
             PreviewRequest::Image(self.path_of(id))
         } else {
             PreviewRequest::Icon(self.path_of(id))
@@ -960,6 +1055,9 @@ fn cleanup_bucket(
     if protection != Protection::Libre || category == Category::Uninstaller {
         return None;
     }
+    if protect::under_program_files(path) {
+        return None;
+    }
     let lower = path.to_string_lossy().replace('/', "\\").to_lowercase();
     if ext == "tmp" || ext == "temp" || lower.contains("\\temp\\") || lower.contains("\\tmp\\") {
         return Some(0);
@@ -1007,6 +1105,22 @@ fn modified_secs(meta: &std::fs::Metadata) -> u64 {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn accessed_secs(meta: &std::fs::Metadata) -> u64 {
+    meta.accessed()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn touch_progress(app: &AppHandle, builder: &mut Builder, path: &Path) {
+    if builder.last_emit.elapsed() < Duration::from_millis(250) {
+        return;
+    }
+    builder.last_emit = Instant::now();
+    emit(app, builder, path);
 }
 
 fn emit(app: &AppHandle, builder: &Builder, path: &Path) {
