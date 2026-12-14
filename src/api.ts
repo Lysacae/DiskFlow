@@ -3,6 +3,7 @@ import { APP_VERSION } from "./format";
 import type {
   Details,
   DriveInfo,
+  DuplicateGroup,
   LatestUpdate,
   ListPage,
   Mode,
@@ -35,6 +36,30 @@ export function listEntries(input: {
   limit: number;
 }): Promise<ListPage> {
   return invoke("list_entries", input);
+}
+
+export function listDuplicates(): Promise<DuplicateGroup[]> {
+  return invoke("list_duplicates");
+}
+
+export function listIgnored(): Promise<string[]> {
+  return invoke("list_ignored");
+}
+
+export function ignoreFolder(): Promise<string[]> {
+  return invoke("ignore_folder");
+}
+
+export function forgetFolder(path: string): Promise<string[]> {
+  return invoke("forget_folder", { path });
+}
+
+export function pickCsvPath(): Promise<string | null> {
+  return invoke("pick_csv_path");
+}
+
+export function exportScan(path: string): Promise<number> {
+  return invoke("export_scan", { path });
 }
 
 export function entryDetails(id: number): Promise<Details> {

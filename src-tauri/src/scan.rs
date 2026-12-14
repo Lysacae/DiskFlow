@@ -57,6 +57,7 @@ pub struct ScanIndex {
     by_cat: [Vec<u32>; 9],
     buckets: [Vec<u32>; 4],
     denied_dirs: u64,
+    ignored_dirs: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -86,6 +87,7 @@ pub struct ScanSummary {
     pub file_count: u64,
     pub dir_count: u64,
     pub denied_dirs: u64,
+    pub ignored_dirs: u64,
     pub system_bytes: u64,
     pub microsoft_bytes: u64,
     pub sensitive_bytes: u64,
@@ -131,6 +133,25 @@ pub struct ListPage {
     pub total_size: u64,
     pub entries: Vec<EntryView>,
     pub crumbs: Vec<Crumb>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateFile {
+    pub id: u32,
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub category: String,
+    pub kept: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub name: String,
+    pub size: u64,
+    pub files: Vec<DuplicateFile>,
 }
 
 pub struct EntryQuery {
@@ -201,13 +222,15 @@ struct Builder {
     kids: Vec<Vec<u32>>,
     buckets: [Vec<u32>; 4],
     denied_dirs: u64,
+    ignored_dirs: u64,
+    ignored: Vec<String>,
     files: u64,
     dirs: u64,
     seen_bytes: u64,
     last_emit: Instant,
 }
 
-pub fn build(app: &AppHandle, letter: &str, cancel: &AtomicBool) -> Result<Built, String> {
+pub fn build(app: &AppHandle, letter: &str, cancel: &AtomicBool, ignored: &[String]) -> Result<Built, String> {
     let (drive, root) = root_from_letter(letter)?;
     let mut builder = Builder {
         drive: drive.clone(),
@@ -217,6 +240,8 @@ pub fn build(app: &AppHandle, letter: &str, cancel: &AtomicBool) -> Result<Built
         kids: Vec::new(),
         buckets: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         denied_dirs: 0,
+        ignored_dirs: 0,
+        ignored: crate::ignored::prepared(ignored),
         files: 0,
         dirs: 0,
         seen_bytes: 0,
@@ -310,6 +335,10 @@ fn ingest_dir(
         let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         let is_dir = meta.is_dir();
         if is_dir && !is_reparse {
+            if crate::ignored::covers(&child_path, &builder.ignored) {
+                builder.ignored_dirs += 1;
+                continue;
+            }
             let cid = ingest_dir(builder, app, &child_path, id, false, depth + 1, cancel)?;
             if attrs & FILE_ATTRIBUTE_HIDDEN != 0 {
                 builder.nodes[cid as usize].flags |= HIDDEN;
@@ -434,6 +463,7 @@ impl Builder {
             by_cat: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             buckets: self.buckets,
             denied_dirs: self.denied_dirs,
+            ignored_dirs: self.ignored_dirs,
         }
     }
 }
@@ -498,6 +528,7 @@ impl ScanIndex {
             file_count,
             dir_count,
             denied_dirs: self.denied_dirs,
+            ignored_dirs: self.ignored_dirs,
             system_bytes,
             microsoft_bytes,
             sensitive_bytes,
@@ -924,6 +955,80 @@ impl ScanIndex {
         (system, microsoft, sensitive)
     }
 
+    pub fn duplicate_groups(&self) -> Vec<DuplicateGroup> {
+        let mut grouped: HashMap<(u64, String), Vec<(u32, u64)>> = HashMap::new();
+        for (id, node) in self.nodes.iter().enumerate().skip(1) {
+            if node.flags & (DIR | DELETED | NO_AUTO) != 0 {
+                continue;
+            }
+            if node.protection != 0 || node.size < 1024 * 1024 {
+                continue;
+            }
+            if node.bucket != NONE_BUCKET && node.bucket != 3 {
+                continue;
+            }
+            let key = (
+                node.size,
+                text(&self.bytes, node.name_off, node.name_len).to_lowercase(),
+            );
+            grouped.entry(key).or_default().push((id as u32, node.mtime));
+        }
+        let mut groups = Vec::new();
+        for ((size, _), mut members) in grouped {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+            let kept = members[0].0;
+            let files: Vec<DuplicateFile> = members
+                .into_iter()
+                .map(|(id, _)| DuplicateFile {
+                    kept: id == kept,
+                    name: self.name(id).to_string(),
+                    path: self.path_of(id).display().to_string(),
+                    size,
+                    category: cat_str(self.nodes[id as usize].category).into(),
+                    id,
+                })
+                .collect();
+            let name = files.first().map(|file| file.name.clone()).unwrap_or_default();
+            groups.push(DuplicateGroup { name, size, files });
+        }
+        groups.sort_by(|left, right| right.size.cmp(&left.size).then(left.name.cmp(&right.name)));
+        groups
+    }
+
+    pub fn export_csv(&self, path: &Path) -> Result<u64, String> {
+        use std::io::Write;
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|e| e.to_string())?;
+        writeln!(out, "Chemin;Nom;Extension;Taille;Catégorie;Protection").map_err(|e| e.to_string())?;
+        let mut count = 0u64;
+        for index in 1..self.nodes.len() {
+            let node = &self.nodes[index];
+            if node.flags & (DIR | DELETED) != 0 {
+                continue;
+            }
+            let id = index as u32;
+            let full = self.path_of(id);
+            writeln!(
+                out,
+                "{};{};{};{};{};{}",
+                csv_cell(&full.display().to_string()),
+                csv_cell(self.name(id)),
+                csv_cell(self.ext(id)),
+                node.size,
+                cat_label(node.category),
+                prot_label(node.protection),
+            )
+            .map_err(|e| e.to_string())?;
+            count += 1;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        Ok(count)
+    }
+
     pub fn bucket_ids(&self, name: &str) -> Option<&[u32]> {
         let index = match name {
             "temporaires" => 0,
@@ -968,6 +1073,36 @@ fn prot_str(code: u8) -> &'static str {
         2 => "microsoft",
         3 => "sensible",
         _ => "libre",
+    }
+}
+
+fn cat_label(code: u8) -> &'static str {
+    match code {
+        1 => "Image",
+        2 => "Vidéo",
+        3 => "Audio",
+        4 => "Document",
+        5 => "Archive",
+        6 => "Exécutable",
+        7 => "Désinstalleur",
+        _ => "Autre",
+    }
+}
+
+fn prot_label(code: u8) -> &'static str {
+    match code {
+        1 => "Système",
+        2 => "Microsoft",
+        3 => "Sensible",
+        _ => "Libre",
+    }
+}
+
+fn csv_cell(value: &str) -> String {
+    if value.contains([';', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
     }
 }
 

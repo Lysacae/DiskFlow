@@ -28,6 +28,7 @@ export type ScanSummary = {
   fileCount: number;
   dirCount: number;
   deniedDirs: number;
+  ignoredDirs: number;
   systemBytes: number;
   microsoftBytes: number;
   sensitiveBytes: number;
@@ -58,6 +59,21 @@ export type Entry = {
 export type Crumb = {
   id: number;
   name: string;
+};
+
+export type DuplicateFile = {
+  id: number;
+  name: string;
+  path: string;
+  size: number;
+  category: string;
+  kept: boolean;
+};
+
+export type DuplicateGroup = {
+  name: string;
+  size: number;
+  files: DuplicateFile[];
 };
 
 export type ListPage = {

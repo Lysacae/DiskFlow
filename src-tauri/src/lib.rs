@@ -1,5 +1,7 @@
 mod actions;
+mod dialogs;
 mod drives;
+mod ignored;
 mod playback;
 mod preview;
 mod protect;
@@ -19,6 +21,7 @@ struct AppState {
     scanning: Arc<AtomicBool>,
     previews: Mutex<Vec<(u32, String)>>,
     playback: Mutex<playback::Hub>,
+    ignored: Mutex<Vec<String>>,
 }
 
 struct FlagReset(Arc<AtomicBool>);
@@ -66,13 +69,14 @@ fn scan_drive(app: AppHandle, letter: String) -> Result<(), String> {
     lock(&state.previews).clear();
     let cancel = state.cancel.clone();
     let scanning = state.scanning.clone();
+    let ignored = lock(&state.ignored).clone();
     let worker = app.clone();
     std::thread::Builder::new()
         .name("diskflow-scan".into())
         .spawn(move || {
             let _reset = FlagReset(scanning);
             let state = worker.state::<AppState>();
-            match scan::build(&worker, &letter, &cancel) {
+            match scan::build(&worker, &letter, &cancel, &ignored) {
                 Ok(built) => {
                     let summary = built.summary.clone();
                     *lock(&state.index) = Some(built.index);
@@ -128,6 +132,13 @@ fn list_entries(
         offset as usize,
         limit,
     )
+}
+
+#[tauri::command]
+fn list_duplicates(state: State<AppState>) -> Result<Vec<scan::DuplicateGroup>, String> {
+    let guard = lock(&state.index);
+    let index = guard.as_ref().ok_or("Aucune analyse.")?;
+    Ok(index.duplicate_groups())
 }
 
 #[tauri::command]
@@ -207,6 +218,58 @@ fn cleanup_run(state: State<AppState>, buckets: Vec<String>) -> Result<actions::
 }
 
 #[tauri::command]
+fn list_ignored(state: State<AppState>) -> Vec<String> {
+    lock(&state.ignored).clone()
+}
+
+#[tauri::command]
+fn ignore_folder(state: State<AppState>) -> Result<Vec<String>, String> {
+    let Some(path) = dialogs::pick_folder()? else {
+        return Ok(lock(&state.ignored).clone());
+    };
+    if ignored::is_drive_root(&path) {
+        return Err("Le disque entier ne peut pas être ignoré.".into());
+    }
+    let mut paths = lock(&state.ignored);
+    let key = ignored::normalize(&path);
+    if !paths.iter().any(|item| ignored::normalize(item) == key) {
+        paths.push(path);
+        ignored::save(&paths)?;
+    }
+    Ok(paths.clone())
+}
+
+#[tauri::command]
+fn forget_folder(state: State<AppState>, path: String) -> Result<Vec<String>, String> {
+    let key = ignored::normalize(&path);
+    let mut paths = lock(&state.ignored);
+    paths.retain(|item| ignored::normalize(item) != key);
+    ignored::save(&paths)?;
+    Ok(paths.clone())
+}
+
+#[tauri::command]
+fn pick_csv_path() -> Result<Option<String>, String> {
+    dialogs::pick_csv()
+}
+
+#[tauri::command]
+async fn export_scan(app: AppHandle, path: String) -> Result<u64, String> {
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return Err("Choisissez un fichier.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let guard = lock(&state.index);
+        let index = guard.as_ref().ok_or("Aucune analyse.")?;
+        index.export_csv(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn launch_entry(state: State<AppState>, id: u32) -> Result<(), String> {
     let guard = lock(&state.index);
     let index = guard.as_ref().ok_or("Aucune analyse.")?;
@@ -262,6 +325,7 @@ pub fn run() {
             scanning: Arc::new(AtomicBool::new(false)),
             previews: Mutex::new(Vec::new()),
             playback: Mutex::new(playback::Hub::new()),
+            ignored: Mutex::new(ignored::load()),
         })
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
@@ -274,6 +338,12 @@ pub fn run() {
             scan_drive,
             cancel_scan,
             list_entries,
+            list_duplicates,
+            list_ignored,
+            ignore_folder,
+            forget_folder,
+            pick_csv_path,
+            export_scan,
             entry_details,
             delete_entries,
             cleanup_run,

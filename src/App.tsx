@@ -12,7 +12,13 @@ import {
   latestUpdate,
   launchEntry,
   listDrives,
+  exportScan,
+  forgetFolder,
+  ignoreFolder,
+  listDuplicates,
   listEntries,
+  listIgnored,
+  pickCsvPath,
   closePlayback,
   configurePlayback,
   openContainingFolder,
@@ -35,6 +41,7 @@ import {
 import type {
   Details,
   DriveInfo,
+  DuplicateGroup,
   Entry,
   LatestUpdate,
   ListPage,
@@ -42,6 +49,40 @@ import type {
   ScanProgress,
   ScanSummary,
 } from "./types";
+
+function dupCategoryIds(mode: Mode): string[] | null {
+  switch (mode) {
+    case "tout":
+      return null;
+    case "images":
+      return ["image"];
+    case "videos":
+      return ["video"];
+    case "audio":
+      return ["audio"];
+    case "documents":
+      return ["document"];
+    case "archives":
+      return ["archive"];
+    case "executables":
+      return ["executable", "desinstalleur"];
+    case "uninstallers":
+      return ["desinstalleur"];
+    default:
+      return [];
+  }
+}
+
+const DUP_SECTIONS: { id: string; label: string }[] = [
+  { id: "image", label: "Images" },
+  { id: "video", label: "Vidéos" },
+  { id: "audio", label: "Audio" },
+  { id: "document", label: "Documents" },
+  { id: "archive", label: "Archives" },
+  { id: "executable", label: "Exécutables" },
+  { id: "desinstalleur", label: "Désinstalleurs" },
+  { id: "autre", label: "Autres" },
+];
 
 const MODES: { id: Mode; label: string }[] = [
   { id: "tout", label: "Tout" },
@@ -141,10 +182,29 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [ignoreOpen, setIgnoreOpen] = useState(false);
+  const [ignored, setIgnored] = useState<string[]>([]);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [dupOpen, setDupOpen] = useState(false);
+  const [dupGroups, setDupGroups] = useState<DuplicateGroup[]>([]);
+  const [dupBusy, setDupBusy] = useState(false);
+  const [dupBox, setDupBox] = useState({ width: 380, height: 340, right: 0 });
   const [unsecured, setUnsecured] = useState(false);
   const [previewHeight, setPreviewHeight] = useState(200);
   const previewDrag = useRef<{ y: number; height: number } | null>(null);
+  const dupDrag = useRef<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    right: number;
+    left: number;
+    top: number;
+  } | null>(null);
+
+  useEffect(() => {
+    void listIgnored().then(setIgnored).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     const blockDrag = (event: DragEvent) => event.preventDefault();
@@ -213,6 +273,28 @@ export default function App() {
       })
       .catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    if (!summary) {
+      setDupGroups([]);
+      return;
+    }
+    let alive = true;
+    setDupBusy(true);
+    void listDuplicates()
+      .then((groups) => {
+        if (alive) setDupGroups(groups);
+      })
+      .catch((error) => {
+        if (alive) showError(error);
+      })
+      .finally(() => {
+        if (alive) setDupBusy(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [summary]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -335,6 +417,37 @@ export default function App() {
   function showUpdate(message: string) {
     setUpdateMessage(message);
     setUpdateTick((tick) => tick + 1);
+  }
+
+  async function addIgnored() {
+    try {
+      setIgnored(await ignoreFolder());
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function removeIgnored(path: string) {
+    try {
+      setIgnored(await forgetFolder(path));
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function exportResult() {
+    if (!summary || busy) return;
+    try {
+      const path = await pickCsvPath();
+      if (!path) return;
+      setBusy(true);
+      const count = await exportScan(path);
+      showInfo(`${formatCount(count)} lignes exportées.`);
+    } catch (error) {
+      showError(error);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function analyse() {
@@ -507,6 +620,17 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
     summary?.buckets
       .filter((bucket) => bucketsOn[bucket.id])
       .reduce((sum, bucket) => sum + bucket.bytes, 0) ?? 0;
+  const dupAllowed = dupCategoryIds(mode);
+  const dupSections = DUP_SECTIONS.map((section) => {
+    const groups = dupGroups.filter((group) => (group.files[0]?.category ?? "autre") === section.id);
+    return { ...section, groups };
+  }).filter(
+    (section) => section.groups.length > 0 && (dupAllowed === null || dupAllowed.includes(section.id)),
+  );
+  const dupCount = dupSections.reduce(
+    (sum, section) => sum + section.groups.reduce((inner, group) => inner + group.files.filter((file) => !file.kept).length, 0),
+    0,
+  );
   const filterActive =
     nameInput.trim() !== "" ||
     pathInput.trim() !== "" ||
@@ -570,7 +694,13 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
         onMouseDown={() => void appWindow.startDragging()}
         onDoubleClick={() => void appWindow.toggleMaximize()}
       >
-        <span className="titlebar-title">DiskFlow</span>
+        <div className="brand titlebar-brand">
+          <img src={appIcon} alt="" draggable={false} />
+          <div>
+            <h1>DiskFlow</h1>
+            <p>Version {APP_VERSION}</p>
+          </div>
+        </div>
         <div className="titlebar-controls" onMouseDown={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
           <div className="pop-anchor">
             <button
@@ -580,6 +710,8 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
                 setHelpOpen((open) => !open);
                 setCleanupOpen(false);
                 setFilterOpen(false);
+                setDupOpen(false);
+                setIgnoreOpen(false);
               }}
             >
               <span className="bars" />
@@ -657,13 +789,6 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
       </div>
       <div className="body">
       <header className="header">
-        <div className="brand">
-          <img src={appIcon} alt="" draggable={false} />
-          <div>
-            <h1>DiskFlow</h1>
-            <p>Version {APP_VERSION}</p>
-          </div>
-        </div>
         <div className="header-actions">
           {updateMessage ? (
             <span className={updateLeaving ? "update-result leaving" : "update-result"}>{updateMessage}</span>
@@ -677,10 +802,52 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
               Mettre à jour
             </button>
           ) : null}
+          <button className="ghost" onClick={() => void exportResult()} disabled={!summary || scanning || busy}>
+            Exporter
+          </button>
           <button className="refresh" onClick={() => void refreshView()} disabled={refreshing}>
             Actualiser
             {refreshing ? <Spinner /> : null}
           </button>
+          <div className="pop-anchor">
+            <button
+              type="button"
+              className={ignoreOpen ? "filter-btn active" : "filter-btn"}
+              onClick={() => {
+                setIgnoreOpen((open) => !open);
+                setCleanupOpen(false);
+                setFilterOpen(false);
+                setHelpOpen(false);
+                setDupOpen(false);
+              }}
+            >
+              Ignorés
+              {ignored.length > 0 ? ` (${formatCount(ignored.length)})` : ""}
+            </button>
+            {ignoreOpen ? (
+              <>
+                <button className="bubble-back" aria-label="Fermer les dossiers ignorés" onClick={() => setIgnoreOpen(false)} />
+                <div className="bubble ignore-bubble" role="dialog" aria-label="Dossiers ignorés">
+                  <h2>Dossiers ignorés</h2>
+                  <p className="hint">Ils sont exclus de la prochaine analyse et du nettoyage.</p>
+                  <div className="bubble-scroll">
+                    {ignored.length === 0 ? <p className="hint">Aucun dossier ignoré.</p> : null}
+                    {ignored.map((path) => (
+                      <div className="ignore-row" key={path}>
+                        <span title={path}>{path}</span>
+                        <button type="button" onClick={() => void removeIgnored(path)}>
+                          Retirer
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <button type="button" className="primary" onClick={() => void addIgnored()}>
+                    Ajouter un dossier
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </div>
           <div className="pop-anchor">
             <button
               className="clean"
@@ -688,6 +855,8 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
                 setCleanupOpen((open) => !open);
                 setFilterOpen(false);
                 setHelpOpen(false);
+                setDupOpen(false);
+                setIgnoreOpen(false);
               }}
             >
               Nettoyage
@@ -804,6 +973,9 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
             {summary.deniedDirs > 0 ? (
               <span>{formatCount(summary.deniedDirs)} dossiers inaccessibles</span>
             ) : null}
+            {summary.ignoredDirs > 0 ? (
+              <span>{formatCount(summary.ignoredDirs)} dossiers ignorés</span>
+            ) : null}
           </div>
           {scannedDrive && scannedDrive.used > summary.totalSize + 100 * 1024 * 1024 ? (
             <span className="isolated-note">
@@ -885,6 +1057,8 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
                     setFilterOpen((open) => !open);
                     setCleanupOpen(false);
                     setHelpOpen(false);
+                    setDupOpen(false);
+                    setIgnoreOpen(false);
                   }}
                 >
                   Filtrer
@@ -925,6 +1099,143 @@ Les éléments système, Microsoft et sensibles sont exclus.`,
                       <button className="ghost" onClick={clearFilters}>
                         Effacer
                       </button>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+              <div className="pop-anchor">
+                <button
+                  type="button"
+                  className={dupOpen ? "filter-btn active" : "filter-btn"}
+                  disabled={!summary || scanning}
+                  onClick={() => {
+                    setDupOpen((open) => !open);
+                    setFilterOpen(false);
+                    setCleanupOpen(false);
+                    setHelpOpen(false);
+                    setIgnoreOpen(false);
+                  }}
+                >
+                  Doublons
+                  {dupCount > 0 ? ` (${formatCount(dupCount)})` : ""}
+                </button>
+                {dupOpen ? (
+                  <>
+                    <button className="bubble-back" aria-label="Fermer les doublons" onClick={() => setDupOpen(false)} />
+                    <div
+                      className="bubble dup-bubble"
+                      role="dialog"
+                      aria-label="Doublons"
+                      style={{ width: dupBox.width, height: dupBox.height, right: dupBox.right }}
+                    >
+                      <h2>Doublons</h2>
+                      <p className="hint">Même nom et même taille, au-dessus de 1 Mo. La copie la plus récente est conservée.</p>
+                      <div className="bubble-scroll">
+                        {dupBusy ? <p className="hint">Chargement…</p> : null}
+                        {!dupBusy && dupSections.length === 0 ? (
+                          <p className="hint">
+                            {mode === "tout" ? "Aucun doublon détecté." : "Aucun doublon dans cet onglet."}
+                          </p>
+                        ) : null}
+                        {dupSections.map((section) => {
+                          const copies = section.groups.reduce(
+                            (sum, group) => sum + group.files.filter((file) => !file.kept).length,
+                            0,
+                          );
+                          return (
+                            <section className="dup-section" key={section.id}>
+                              <h3>
+                                {section.label}
+                                <span>{formatCount(copies)}</span>
+                              </h3>
+                              {section.groups.map((group) => (
+                                <div className="dup-group" key={`${section.id}-${group.name}-${group.size}-${group.files[0]?.id ?? 0}`}>
+                                  <div className="dup-head">
+                                    <strong title={group.name}>{group.name}</strong>
+                                    <span>{formatSize(group.size)}</span>
+                                  </div>
+                                  {group.files.map((file) => (
+                                    <div
+                                      key={file.id}
+                                      className={file.kept ? "dup-file kept" : "dup-file"}
+                                      onClick={() => setSelectedId(file.id)}
+                                    >
+                                      <span className="dup-path" title={file.path}>
+                                        {file.path}
+                                      </span>
+                                      <span className="dup-side">
+                                        {file.kept ? <span className="dup-kept">Conservé</span> : null}
+                                        <button
+                                          type="button"
+                                          className="dup-delete"
+                                          disabled={busy}
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            askDelete([file.id]);
+                                          }}
+                                        >
+                                          Supprimer
+                                        </button>
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ))}
+                            </section>
+                          );
+                        })}
+                      </div>
+                      <div className="dup-foot">
+                        <button
+                          type="button"
+                          className="dup-grip"
+                          aria-label="Redimensionner les doublons"
+                          onPointerDown={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            const bubble = event.currentTarget.closest(".dup-bubble");
+                            if (!(bubble instanceof HTMLElement)) return;
+                            const rect = bubble.getBoundingClientRect();
+                            dupDrag.current = {
+                              x: event.clientX,
+                              y: event.clientY,
+                              width: rect.width,
+                              height: rect.height,
+                              right: dupBox.right,
+                              left: rect.left,
+                              top: rect.top,
+                            };
+                            event.currentTarget.setPointerCapture(event.pointerId);
+                          }}
+                          onPointerMove={(event) => {
+                            const drag = dupDrag.current;
+                            if (!drag) return;
+                            const dx = event.clientX - drag.x;
+                            const dy = event.clientY - drag.y;
+                            const maxW = Math.max(320, window.innerWidth - drag.left - 16);
+                            const maxH = Math.max(220, window.innerHeight - drag.top - 16);
+                            const width = Math.round(Math.min(maxW, Math.max(320, drag.width + dx)));
+                            const height = Math.round(Math.min(maxH, Math.max(220, drag.height + dy)));
+                            setDupBox({
+                              width,
+                              height,
+                              right: drag.right - (width - drag.width),
+                            });
+                          }}
+                          onPointerUp={() => {
+                            dupDrag.current = null;
+                          }}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                            <path
+                              d="M10.6 2.2L2.2 10.6M10.6 5.8L5.8 10.6M10.6 9.2L9.2 10.6"
+                              stroke="currentColor"
+                              strokeWidth="1.35"
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                        </button>
+                      </div>
                     </div>
                   </>
                 ) : null}
@@ -1123,6 +1434,7 @@ function Spinner() {
 
 const WEB_IMAGES = new Set(["jpg", "jpeg", "jfif", "png", "gif", "bmp", "webp", "svg", "ico", "avif"]);
 const WEB_VIDEOS = new Set(["mp4", "m4v", "webm"]);
+const WEB_AUDIO = new Set(["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma"]);
 const REMUX_VIDEOS = new Set(["mkv", "avi", "mov"]);
 
 function fileExtension(details: Details): string {
@@ -1150,6 +1462,18 @@ function MiniPreview({ details }: { details: Details }) {
   }
   if (REMUX_VIDEOS.has(extension)) {
     return <RemuxPreview key={details.id} path={details.path} poster={details.preview} />;
+  }
+  if (!directFailed && WEB_AUDIO.has(extension)) {
+    return (
+      <audio
+        key={details.id}
+        src={convertFileSrc(details.path)}
+        controls
+        preload="metadata"
+        draggable={false}
+        onError={() => setDirectFailed(true)}
+      />
+    );
   }
   if (!directFailed && WEB_IMAGES.has(extension)) {
     return (

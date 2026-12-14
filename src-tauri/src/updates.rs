@@ -28,7 +28,7 @@ pub struct LatestUpdate {
 
 type Version = (u32, u32, u32, u32);
 
-const DISPLAY_VERSION: &str = "0.1.0.01";
+const DISPLAY_VERSION: &str = "0.1.0.02";
 
 struct ListedRelease {
     version: Version,
